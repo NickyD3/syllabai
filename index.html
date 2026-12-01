@@ -354,6 +354,19 @@
         </div>
 
         <div>
+          <label for="gemini-api-key-input" class="block text-xs font-semibold text-slate-700 mb-1">
+            Gemini API Key <span class="font-normal text-slate-400">(AI-powered parsing — saved only in this browser)</span>
+          </label>
+          <input
+            id="gemini-api-key-input"
+            type="password"
+            placeholder="Paste your Gemini API key (ai.google.dev)"
+            class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900"
+          />
+          <p class="text-[11px] text-slate-400 mt-1">Leave blank to use the built-in offline scanner instead of AI.</p>
+        </div>
+
+        <div>
           <label class="block text-xs font-semibold text-slate-700 mb-1.5">Syllabus File</label>
           <div
             id="syllabus-dropzone"
@@ -1144,7 +1157,193 @@
       return 'Other';
     }
 
-    function extractAssignmentsFromPlainText(plainText, semesterStartIso = '2026-08-24') {
+    // ---------------------------------------------------------------------
+    // AI-powered syllabus parser (Google Gemini) with deterministic date
+    // resolution and automatic offline fallback. Replaces the previous
+    // pure-regex extractor as the primary path; the regex extractor is kept
+    // below (renamed) as the fallback when no API key is set or the AI
+    // call fails for any reason.
+    // ---------------------------------------------------------------------
+
+    const GEMINI_MODEL_CHAIN = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+    const GEMINI_KEY_STORAGE = 'syllabai_gemini_api_key';
+
+    function getGeminiApiKey() {
+      try {
+        return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+      } catch {
+        return '';
+      }
+    }
+
+    function saveGeminiApiKey(key) {
+      try {
+        if (key) localStorage.setItem(GEMINI_KEY_STORAGE, key.trim());
+      } catch {
+        /* ignore storage errors (private browsing, etc.) */
+      }
+    }
+
+    const WEEKDAY_OFFSET_FROM_MONDAY = {
+      monday: 0, mon: 0,
+      tuesday: 1, tue: 1, tues: 1,
+      wednesday: 2, wed: 2,
+      thursday: 3, thu: 3, thurs: 3,
+      friday: 4, fri: 4,
+      saturday: 5, sat: 5,
+      sunday: 6, sun: 6,
+    };
+
+    // Deterministic date resolution: the AI NEVER does date arithmetic.
+    // It only reports what the syllabus text says ("Week 3 Friday", a
+    // literal date, or nothing). This function converts relative
+    // references into real dates — the single biggest anti-hallucination
+    // safeguard in the pipeline.
+    function resolveRelativeDate(reference, semesterStartIso) {
+      if (!reference) return null;
+      const weekMatch = /\b(?:week|wk)\s*(\d{1,2})\b/i.exec(reference);
+      if (!weekMatch) return null;
+
+      const weekNum = Math.max(1, Number(weekMatch[1]));
+      const dayMatch = /\b(monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thurs|friday|fri|saturday|sat|sunday|sun)\b/i.exec(reference);
+      const dayOffset = dayMatch ? WEEKDAY_OFFSET_FROM_MONDAY[dayMatch[1].toLowerCase()] : 4; // default Friday
+
+      const base = parseLocalDate(semesterStartIso || '2026-08-24');
+      return toIsoDate(addDays(base, (weekNum - 1) * 7 + dayOffset));
+    }
+
+    function buildGeminiSyllabusPrompt(plainText) {
+      return `You are a precise data-extraction engine for college syllabi. Extract every graded item: assignments, homework, quizzes, tests, exams, projects, papers, and labs.
+
+STRICT RULES — follow exactly:
+1. ONLY extract items that are explicitly present in the text below. Never invent, guess, or assume an assignment exists.
+2. For dates: if the text gives an explicit calendar date, put it in "due_date" as YYYY-MM-DD (assume year 2026 if no year is given). If the text only gives a relative reference like "Week 3", "Week 10 Friday", or "Module 4", put that exact phrase in "relative_reference" and leave "due_date" null. NEVER calculate or guess an absolute date yourself from a relative reference.
+3. "source_text" must be an exact verbatim quote (word-for-word, copy-pasted) from the text below proving this item exists. Never paraphrase it.
+4. If an item has no date information of any kind, still include it with both "due_date" and "relative_reference" set to null.
+5. Set "confidence" to "high" only if the title and date both come from a single unambiguous line of text; "medium" if you had to infer the title from a table/surrounding context; "low" if the date is genuinely unclear.
+6. Classify "type" as one of: assignment, quiz, exam, project, lab, reading, other.
+7. Return ONLY a JSON array, no prose, no markdown fences.
+
+JSON array schema per item:
+{"title": string, "type": string, "due_date": string|null, "relative_reference": string|null, "source_text": string, "confidence": "high"|"medium"|"low"}
+
+SYLLABUS TEXT:
+"""
+${plainText.slice(0, 18000)}
+"""`;
+    }
+
+    async function callGeminiModel(model, apiKey, prompt) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+          },
+        }),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        const err = new Error(`Gemini ${model} request failed (${res.status}): ${errBody.slice(0, 300)}`);
+        err.status = res.status;
+        throw err;
+      }
+
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+      if (!text.trim()) throw new Error(`Gemini ${model} returned an empty response.`);
+
+      const cleaned = text.trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+      return JSON.parse(cleaned);
+    }
+
+    // Retries transient overload/rate-limit errors with backoff, then
+    // automatically falls through the model chain before giving up.
+    async function callGeminiWithRetryAndFallback(apiKey, prompt) {
+      let lastErr = null;
+      for (const model of GEMINI_MODEL_CHAIN) {
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            return await callGeminiModel(model, apiKey, prompt);
+          } catch (err) {
+            lastErr = err;
+            const transient = err.status === 503 || err.status === 429;
+            if (transient && attempt < maxAttempts) {
+              const delayMs = Math.min(2000 * 2 ** (attempt - 1), 8000) + Math.random() * 400;
+              await new Promise((r) => setTimeout(r, delayMs));
+              continue;
+            }
+            break; // non-transient, or out of attempts for this model -> try next model
+          }
+        }
+      }
+      throw lastErr || new Error('All Gemini models failed.');
+    }
+
+    async function extractAssignmentsWithAI(plainText, semesterStartIso, apiKey) {
+      const prompt = buildGeminiSyllabusPrompt(plainText);
+      const rawItems = await callGeminiWithRetryAndFallback(apiKey, prompt);
+      if (!Array.isArray(rawItems)) throw new Error('Gemini returned an unexpected response shape.');
+
+      const resolved = [];
+      let skippedNoDate = 0;
+
+      for (const raw of rawItems) {
+        const title = String(raw?.title || '').trim();
+        if (!title) continue;
+
+        let date = raw?.due_date && /^\d{4}-\d{2}-\d{2}$/.test(raw.due_date) ? raw.due_date : null;
+        if (!date && raw?.relative_reference) {
+          date = resolveRelativeDate(raw.relative_reference, semesterStartIso);
+        }
+
+        if (!date) {
+          skippedNoDate++;
+          continue; // keep behavior consistent with the offline parser: no date = not calendar-ready
+        }
+
+        const type = String(raw?.type || 'other').toLowerCase();
+        const typeLabel = { assignment: 'Assignment', quiz: 'Quiz', exam: 'Exam', project: 'Project', lab: 'Lab', reading: 'Reading', other: 'Other' }[type] || 'Other';
+        const confidence = String(raw?.confidence || 'medium').toLowerCase();
+        const confidenceLabel = confidence === 'high' ? 'High' : confidence === 'low' ? 'Low' : 'Medium';
+
+        resolved.push({
+          title,
+          type: typeLabel,
+          date,
+          time: '23:59',
+          sourceProof: String(raw?.source_text || '').trim() || title,
+          confidence: confidenceLabel,
+        });
+      }
+
+      return { items: resolved, skippedNoDate };
+    }
+
+    // Single entry point used by the UI. Tries AI first (if a key is
+    // configured); automatically and silently falls back to the offline
+    // regex scanner on any failure so the app always produces a result.
+    async function extractAssignmentsSmart(plainText, semesterStartIso) {
+      const apiKey = getGeminiApiKey();
+      if (!apiKey) {
+        return { items: extractAssignmentsFromPlainTextOffline(plainText, semesterStartIso), mode: 'offline', skippedNoDate: 0 };
+      }
+      try {
+        const { items, skippedNoDate } = await extractAssignmentsWithAI(plainText, semesterStartIso, apiKey);
+        return { items, mode: 'ai', skippedNoDate };
+      } catch (err) {
+        console.warn('Gemini parsing failed, falling back to offline scanner:', err);
+        return { items: extractAssignmentsFromPlainTextOffline(plainText, semesterStartIso), mode: 'offline-fallback', skippedNoDate: 0, error: err };
+      }
+    }
+
+    function extractAssignmentsFromPlainTextOffline(plainText, semesterStartIso = '2026-08-24') {
       const lines = String(plainText || '').split('\n');
       const candidates = [];
       let activeDate = null;
@@ -1258,7 +1457,8 @@
           throw new Error('Could not extract readable text from the selected syllabus file.');
         }
         const semesterStart = document.getElementById('semester-start-input')?.value || '2026-08-24';
-        const items = extractAssignmentsFromPlainText(plainText, semesterStart);
+        setLoadingOverlay(true, 'Scanning syllabus...', getGeminiApiKey() ? 'Asking Gemini to extract assignments...' : 'Running offline scanner...');
+        const { items, mode, skippedNoDate, error } = await extractAssignmentsSmart(plainText, semesterStart);
         appState.pendingScan = {
           fileName: file.name,
           plainText,
@@ -1266,7 +1466,15 @@
           semesterStart,
         };
         updateScanBadgeAndButton();
-        showToast(`Scanned ${file.name} (${items.length} items found).`, 'success');
+
+        if (mode === 'ai') {
+          const skippedNote = skippedNoDate ? ` (${skippedNoDate} item(s) had no determinable date and were skipped — add manually if needed)` : '';
+          showToast(`AI-scanned ${file.name}: ${items.length} items found${skippedNote}.`, 'success');
+        } else if (mode === 'offline-fallback') {
+          showToast(`Gemini parsing failed (${error?.message || 'unknown error'}), used offline scanner instead: ${items.length} items found.`, 'info');
+        } else {
+          showToast(`Scanned ${file.name} with offline scanner (${items.length} items found). Add a Gemini API key for AI-powered parsing.`, 'info');
+        }
       } catch (err) {
         appState.pendingScan = null;
         updateScanBadgeAndButton();
@@ -1280,6 +1488,8 @@
       appState.pendingScan = null;
       document.getElementById('course-form')?.reset();
       updateScanBadgeAndButton();
+      const keyInput = document.getElementById('gemini-api-key-input');
+      if (keyInput) keyInput.value = getGeminiApiKey();
       document.getElementById('course-modal')?.classList.remove('hidden');
     }
 
@@ -1485,6 +1695,10 @@
     safeOn('syllabus-file-input', 'change', async (e) => {
       const file = e.target.files?.[0];
       if (file) await handleSyllabusFile(file);
+    });
+
+    safeOn('gemini-api-key-input', 'change', (e) => {
+      saveGeminiApiKey(e.target.value || '');
     });
 
     const dropzone = document.getElementById('syllabus-dropzone');
