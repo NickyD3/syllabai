@@ -1147,19 +1147,57 @@
     function extractAssignmentsFromPlainText(plainText, semesterStartIso = '2026-08-24') {
       const lines = String(plainText || '').split('\n');
       const candidates = [];
-      let activeDate = null;
+      const PROXIMITY_WINDOW = 2; // lines above/below allowed to supply a date
 
       const keywordRegex =
         /\b(homework|quiz|exam|midterm|final|test|lab|project|assignment|basic\s+skills|learning\s+strategies\s+survey|climate\s+science\s+discussion|comprehensive\s+(?:practice\s+)?quizzes?)\b/i;
 
+      // Pre-compute any literal date found on each line, so nearby lines can be checked cheaply.
+      const lineDates = lines.map((raw) => {
+        const trimmed = raw.trim();
+        if (!trimmed || /^\|?\s*date\s*\|/i.test(trimmed) || /^[-|:\s]+$/.test(trimmed)) return null;
+        return parseMonthDayFromLine(trimmed, 2026);
+      });
+
+      // A line counts as "prose" (a full sentence in a paragraph) rather than a
+      // table/list row if it's long and ends in sentence punctuation. Prose lines
+      // must carry their own date — they never borrow a date from a nearby line,
+      // since that's exactly how unrelated policy text ("exams are worth 60%...")
+      // was previously being matched to a stray date elsewhere on the page.
+      function isProseLine(text) {
+        const trimmed = text.trim();
+        const wordCount = trimmed.split(/\s+/).length;
+        // Sentence-ending punctuation plus a reasonable word count is a strong
+        // signal this is a descriptive sentence, not a table/list schedule entry.
+        return wordCount > 6 && /[.!?]\s*$/.test(trimmed);
+      }
+
+      // Finds a usable date for a given keyword line: same line first, then (only
+      // for short table/list-style lines) nearby lines within PROXIMITY_WINDOW,
+      // then a "Week N" reference on the line itself.
+      // Returns null if nothing concrete is nearby — caller must then DROP the item.
+      function findNearbyDate(lineIndex, part) {
+        const sameLine = parseMonthDayFromLine(part, 2026) || lineDates[lineIndex];
+        if (sameLine) return sameLine;
+
+        const weekDate = parseWeekDate(part, semesterStartIso);
+        if (weekDate) return weekDate;
+
+        if (isProseLine(part)) return null; // prose never borrows a date from elsewhere
+
+        for (let offset = 1; offset <= PROXIMITY_WINDOW; offset++) {
+          const before = lineIndex - offset;
+          const after = lineIndex + offset;
+          if (before >= 0 && lineDates[before] && !isProseLine(lines[before])) return lineDates[before];
+          if (after < lines.length && lineDates[after] && !isProseLine(lines[after])) return lineDates[after];
+        }
+
+        return null;
+      }
+
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (!line || /^\|?\s*date\s*\|/i.test(line) || /^[-|:\s]+$/.test(line)) continue;
-
-        const lineDate = parseMonthDayFromLine(line, 2026);
-        if (lineDate) {
-          activeDate = lineDate;
-        }
 
         if (isNegatedItem(line) || isOpenOnlyWithoutDue(line)) continue;
 
@@ -1169,16 +1207,14 @@
           if (/^lecture\s+\d+/i.test(part) || /^review\s+for\s+exam/i.test(part) || /recitation/i.test(part)) continue;
           if (isNegatedItem(part) || isOpenOnlyWithoutDue(part)) continue;
 
+          // Barrier: only create an item if a real date is found on this line or
+          // within PROXIMITY_WINDOW lines of it. Prose mentioning "exam"/"assignment"
+          // with no date nearby (e.g. grading-policy text) is dropped, not guessed at.
+          const dueDate = findNearbyDate(i, part);
+          if (!dueDate) continue;
+
           const title = condenseAssignmentTitle(part);
           if (!title) continue;
-
-          const dueDate =
-            parseMonthDayFromLine(part, 2026) ||
-            lineDate ||
-            parseWeekDate(part, semesterStartIso) ||
-            activeDate;
-
-          if (!dueDate) continue;
 
           candidates.push({
             title,
