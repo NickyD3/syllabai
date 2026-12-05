@@ -565,7 +565,7 @@
     ];
     const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const GOOGLE_CALENDAR_SCOPE =
-      'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
+      'https://www.googleapis.com/auth/calendar.app.created https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
 
     const appState = {
       user: null,
@@ -1085,10 +1085,8 @@
       const wkMatch = /\b(?:week|wk)\s*(\d{1,2})\b/i.exec(line);
       if (!wkMatch) return null;
       const weekNum = Math.max(1, Number(wkMatch[1]));
-      const dayMatch = /\b(monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thurs|friday|fri|saturday|sat|sunday|sun)\b/i.exec(line);
-      const dayOffset = dayMatch ? WEEKDAY_OFFSET_FROM_MONDAY[dayMatch[1].toLowerCase()] : 4; // default Friday
       const base = parseLocalDate(semesterStartIso || '2026-08-24');
-      return toIsoDate(addDays(base, (weekNum - 1) * 7 + dayOffset));
+      return toIsoDate(addDays(base, (weekNum - 1) * 7 + 4));
     }
 
     function isOpenOnlyWithoutDue(line) {
@@ -1146,31 +1144,7 @@
       return 'Other';
     }
 
-    // ---------------------------------------------------------------------
-    // Free, fully offline syllabus parser. Runs entirely in the browser —
-    // no API key, no account, no external service, and no network request
-    // of any kind. It scans the extracted syllabus text for assignment/
-    // quiz/exam/project keywords alongside nearby dates (literal calendar
-    // dates or "Week N" style references resolved against the semester
-    // start date) and only keeps items where a date could be determined.
-    // ---------------------------------------------------------------------
-
-    const WEEKDAY_OFFSET_FROM_MONDAY = {
-      monday: 0, mon: 0,
-      tuesday: 1, tue: 1, tues: 1,
-      wednesday: 2, wed: 2,
-      thursday: 3, thu: 3, thurs: 3,
-      friday: 4, fri: 4,
-      saturday: 5, sat: 5,
-      sunday: 6, sun: 6,
-    };
-
-    // Single entry point used by the UI.
-    async function extractAssignmentsSmart(plainText, semesterStartIso) {
-      return { items: extractAssignmentsFromPlainTextOffline(plainText, semesterStartIso), mode: 'offline', skippedNoDate: 0 };
-    }
-
-    function extractAssignmentsFromPlainTextOffline(plainText, semesterStartIso = '2026-08-24') {
+    function extractAssignmentsFromPlainText(plainText, semesterStartIso = '2026-08-24') {
       const lines = String(plainText || '').split('\n');
       const candidates = [];
       let activeDate = null;
@@ -1284,8 +1258,7 @@
           throw new Error('Could not extract readable text from the selected syllabus file.');
         }
         const semesterStart = document.getElementById('semester-start-input')?.value || '2026-08-24';
-        setLoadingOverlay(true, 'Scanning syllabus...', 'Scanning for assignments, quizzes, exams, and projects...');
-        const { items } = await extractAssignmentsSmart(plainText, semesterStart);
+        const items = extractAssignmentsFromPlainText(plainText, semesterStart);
         appState.pendingScan = {
           fileName: file.name,
           plainText,
@@ -1293,9 +1266,7 @@
           semesterStart,
         };
         updateScanBadgeAndButton();
-
-        const skippedNote = items.length === 0 ? ' Try reviewing the extracted text below and adding items manually if the format was unusual.' : '';
-        showToast(`Scanned ${file.name}: ${items.length} item(s) found.${skippedNote}`, items.length ? 'success' : 'info');
+        showToast(`Scanned ${file.name} (${items.length} items found).`, 'success');
       } catch (err) {
         appState.pendingScan = null;
         updateScanBadgeAndButton();
